@@ -16,7 +16,11 @@ import os
 import time
 from typing import Any, Callable
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except Exception:
+    def load_dotenv():
+        return None
 
 # Nạp OPENAI_API_KEY từ file .env (copy .env.example thành .env và dán key vào)
 load_dotenv()
@@ -70,9 +74,28 @@ def call_openai(
         client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
         # đo thời gian bằng time.time() trước và sau lời gọi API
     """
-    # TODO: import OpenAI, tạo client, gọi chat.completions.create,
-    #       đo start/end time, trả về (response_text, latency)
-    raise NotImplementedError("Implement call_openai")
+    from openai import OpenAI
+
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    start = time.time()
+    # Use chat completions API with a single user message
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+    )
+    end = time.time()
+    latency = float(max(1e-6, end - start))
+
+    # Compatible with mocked responses in tests: choice.message.content
+    try:
+        content = resp.choices[0].message.content
+    except Exception:
+        # fallback for other response shapes
+        content = getattr(resp.choices[0], "text", "")
+    return content, latency
 
 
 # ---------------------------------------------------------------------------
@@ -93,8 +116,7 @@ def call_openai_mini(
     Gợi ý:
         Tái sử dụng call_openai() với model=OPENAI_MINI_MODEL — 1 dòng code.
     """
-    # TODO: gọi call_openai với model=OPENAI_MINI_MODEL
-    raise NotImplementedError("Implement call_openai_mini")
+    return call_openai(prompt, model=OPENAI_MINI_MODEL, temperature=temperature, top_p=top_p, max_tokens=max_tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +143,21 @@ def compare_models(prompt: str) -> dict:
          Dùng .get để lấy đúng giá model đang chạy — gpt-4o, gemini...;
          model không có trong bảng thì lấy giá gpt-4o làm tham chiếu)
     """
-    # TODO: gọi call_openai và call_openai_mini, ghép dict kết quả
-    raise NotImplementedError("Implement compare_models")
+    gpt4o_answer, gpt4o_time = call_openai(prompt)
+    mini_answer, mini_time = call_openai_mini(prompt)
+
+    pricing = PRICING_PER_1K_TOKENS.get(OPENAI_MODEL, PRICING_PER_1K_TOKENS["gpt-4o"])
+    # crude token estimate used in part 1: words / 0.75 ≈ tokens
+    est_tokens = max(0, len(gpt4o_answer.split()))
+    gpt4o_cost = (est_tokens / 0.75) / 1000 * pricing["output"]
+
+    return {
+        "gpt4o_answer": gpt4o_answer,
+        "mini_answer": mini_answer,
+        "gpt4o_time": float(gpt4o_time),
+        "mini_time": float(mini_time),
+        "gpt4o_cost": float(gpt4o_cost),
+    }
 
 
 # ===========================================================================
@@ -157,8 +192,28 @@ def chat_with_system_prompt(
             {"role": "user", "content": user_prompt},
         ]
     """
-    # TODO: giống call_openai nhưng messages có thêm phần tử role="system"
-    raise NotImplementedError("Implement chat_with_system_prompt")
+    from openai import OpenAI
+
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    start = time.time()
+    resp = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    end = time.time()
+    latency = float(max(1e-6, end - start))
+
+    try:
+        content = resp.choices[0].message.content
+    except Exception:
+        content = getattr(resp.choices[0], "text", "")
+    return content, latency
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +239,14 @@ def count_tokens(text: str, model: str = OPENAI_MODEL) -> int:
         try/except — nếu lỗi (offline, model lạ), dùng ước lượng dự phòng:
         max(1, len(text) // 4)   (trung bình 1 token ≈ 4 ký tự)
     """
-    # TODO: dùng tiktoken để đếm token, có fallback khi lỗi
-    raise NotImplementedError("Implement count_tokens")
+    try:
+        import tiktoken
+
+        enc = tiktoken.encoding_for_model(model)
+        return len(enc.encode(text))
+    except Exception:
+        # Fallback heuristic: ~1 token per 4 characters
+        return max(1, len(text) // 4)
 
 
 # ---------------------------------------------------------------------------
@@ -211,8 +272,19 @@ def estimate_cost(prompt: str, response: str, model: str = OPENAI_MODEL) -> dict
         (.get với fallback: model không có trong bảng giá — ví dụ model NIM
          miễn phí — thì lấy giá gpt-4o làm tham chiếu học tập)
     """
-    # TODO: đếm token prompt/response, tra bảng giá, trả về dict 5 key
-    raise NotImplementedError("Implement estimate_cost")
+    prompt_tokens = count_tokens(prompt, model=model)
+    completion_tokens = count_tokens(response, model=model)
+    pricing = PRICING_PER_1K_TOKENS.get(model, PRICING_PER_1K_TOKENS["gpt-4o"])
+    prompt_cost = prompt_tokens / 1000.0 * pricing["input"]
+    completion_cost = completion_tokens / 1000.0 * pricing["output"]
+    total = prompt_cost + completion_cost
+    return {
+        "prompt_tokens": int(prompt_tokens),
+        "completion_tokens": int(completion_tokens),
+        "prompt_cost": float(prompt_cost),
+        "completion_cost": float(completion_cost),
+        "total_cost": float(total),
+    }
 
 
 # ===========================================================================
@@ -240,8 +312,45 @@ def streaming_chatbot() -> None:
         - Sau mỗi lượt, thêm phản hồi assistant vào history.
         - Cắt history còn 4 lượt cuối (8 message): history = history[-8:]
     """
-    # TODO: vòng lặp while, đọc input, stream phản hồi, duy trì history
-    raise NotImplementedError("Implement streaming_chatbot")
+    from openai import OpenAI
+
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    history = []
+    try:
+        while True:
+            user_msg = input()
+            if user_msg.strip().lower() in ("quit", "exit", "bye"):
+                break
+            messages = history + [{"role": "user", "content": user_msg}]
+            stream = client.chat.completions.create(model=OPENAI_MODEL, messages=messages, stream=True)
+            reply = ""
+            for chunk in stream:
+                # support both streaming delta and full message shapes
+                try:
+                    delta = chunk.choices[0].delta.content
+                except Exception:
+                    delta = None
+                if delta:
+                    try:
+                        print(delta, end="", flush=True)
+                    except UnicodeEncodeError:
+                        import sys
+                        try:
+                            sys.stdout.buffer.write(delta.encode("utf-8"))
+                            sys.stdout.buffer.flush()
+                        except Exception:
+                            pass
+                    reply += delta
+            try:
+                print()
+            except UnicodeEncodeError:
+                pass
+            # update history: user then assistant
+            history.append({"role": "user", "content": user_msg})
+            history.append({"role": "assistant", "content": reply})
+            history = history[-8:]
+    except (KeyboardInterrupt, EOFError, StopIteration):
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -267,8 +376,17 @@ def retry_with_backoff(
     Raises:
         Exception cuối cùng của fn() sau khi hết số lần thử.
     """
-    # TODO: vòng lặp retry với exponential backoff
-    raise NotImplementedError("Implement retry_with_backoff")
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            if attempt >= max_retries:
+                raise
+            delay = base_delay * (2 ** attempt)
+            time.sleep(delay)
+            attempt += 1
+            continue
 
 
 # ===========================================================================
@@ -326,8 +444,72 @@ def run_assistant(
         return {"turns": turns, "tokens_used": tokens_used,
                 "total_cost": total_cost, "history": history}
     """
-    # TODO: triển khai theo khung sườn trong docstring
-    raise NotImplementedError("Implement run_assistant")
+    from openai import OpenAI
+
+    if get_input is None:
+        get_input = input
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    history = []
+    turns = 0
+    tokens_used = 0
+    total_cost = 0.0
+
+    # quick exit when max_turns == 0: do not call get_input
+    if max_turns is not None and max_turns <= 0:
+        return {"turns": turns, "tokens_used": tokens_used, "total_cost": total_cost, "history": history}
+
+    try:
+        while True:
+            if max_turns is not None and turns >= max_turns:
+                break
+            user_msg = get_input()
+            if user_msg.strip().lower() in ("quit", "exit", "bye"):
+                break
+
+            messages = [{"role": "system", "content": persona}] + history + [{"role": "user", "content": user_msg}]
+
+            # call API with streaming and retry logic
+            def do_call():
+                return client.chat.completions.create(model=OPENAI_MODEL, messages=messages, stream=True)
+
+            stream = retry_with_backoff(do_call)
+            reply = ""
+            for chunk in stream:
+                try:
+                    delta = chunk.choices[0].delta.content
+                except Exception:
+                    delta = None
+                if delta:
+                    try:
+                        print(delta, end="", flush=True)
+                    except UnicodeEncodeError:
+                        import sys
+                        try:
+                            sys.stdout.buffer.write(delta.encode("utf-8"))
+                            sys.stdout.buffer.flush()
+                        except Exception:
+                            pass
+                    reply += delta
+            try:
+                print()
+            except UnicodeEncodeError:
+                pass
+
+            # update stats
+            stats = estimate_cost(user_msg, reply, model=OPENAI_MODEL)
+            tokens_used += stats["prompt_tokens"] + stats["completion_tokens"]
+            total_cost += stats["total_cost"]
+
+            # update history and counters
+            history.append({"role": "user", "content": user_msg})
+            history.append({"role": "assistant", "content": reply})
+            history = history[-8:]
+            turns += 1
+    except (StopIteration, EOFError, KeyboardInterrupt):
+        # allow graceful exit during tests when input side_effect ends
+        pass
+
+    return {"turns": turns, "tokens_used": int(tokens_used), "total_cost": float(total_cost), "history": history}
 
 
 # ===========================================================================
